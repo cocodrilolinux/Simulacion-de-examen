@@ -1,0 +1,9 @@
+.git
+.gitignore
+.vercel
+.vercelignore
+README.md
+server.py
+examen.py
+__pycache__
+*.pyc

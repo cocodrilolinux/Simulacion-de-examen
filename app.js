@@ -8,6 +8,14 @@
   const STORAGE_KEY = 'simulacro-examen:v1';
   const POINTS = 20;
   const LETTERS = ['A', 'B', 'C', 'D', 'E'];
+  const BANK_FILE = 'Banco_de_Preguntas.md';
+  const PER_COURSE = 15;
+  const COURSE_RE = /^#\s+(CURSO\s+\d+)\s*:\s*(.+?)\s*$/gm;
+  const KEY_HEADING_RE = /^##\s+Clave de respuestas\s*$/im;
+  const QUESTION_RE = /^(?:###\s+(\d+)\.\s+(.*?)|\*\*(\d+)\.\s+(.*?)\*\*)\s*$/gm;
+  const OPTION_RE = /^\s*(?:[-*]\s+)?\*\*([A-E])[.)]\*\*\s*(.+?)\s*$|^\s*([A-E])[.)]\s*(.+?)\s*$/;
+  const TABLE_ANSWER_RE = /(\d+)\s*\|\s*([A-E])(?=\s*\|)/g;
+  const INLINE_ANSWER_RE = /(\d+)\.\s*([A-E])(?=\s*(?:[·•]|\n|$))/gm;
   const COURSE_SHORT = {
     'CURSO 01': 'Apps móviles',
     'CURSO 02': 'IoT',
@@ -205,9 +213,171 @@
 
   /* ---------- Banco de preguntas ---------- */
 
+  function allMatches(text, regex) {
+    // Se clona la expresión para no depender de su lastIndex entre llamadas.
+    return [...text.matchAll(new RegExp(regex.source, regex.flags))];
+  }
+
+  function cleanText(value) {
+    return String(value ?? '').replace(/\s+/g, ' ').trim();
+  }
+
+  function parseAnswers(keyText, courseLabel) {
+    const answers = {};
+
+    // Formato tabla: | 1 | B | 15 | B | ...
+    for (const match of allMatches(keyText, TABLE_ANSWER_RE)) {
+      answers[Number(match[1])] = match[2];
+    }
+
+    // Formato en línea: 1. B · 2. C · ...
+    for (const match of allMatches(keyText, INLINE_ANSWER_RE)) {
+      const number = Number(match[1]);
+      if (!(number in answers)) answers[number] = match[2];
+    }
+
+    if (Object.keys(answers).length === 0) {
+      throw new Error(`${courseLabel}: no se encontró ninguna clave de respuestas.`);
+    }
+
+    return answers;
+  }
+
+  function parseQuestionBlock(number, rawText, block, courseLabel) {
+    const statementParts = [cleanText(rawText)];
+    const options = {};
+    let currentLetter = null;
+
+    for (const line of block.split('\n')) {
+      const stripped = line.trim();
+      if (!stripped || stripped === '---') continue;
+      // Encabezados de sección que aparecen entre bloques de preguntas.
+      if (stripped.startsWith('#')) continue;
+
+      const optionMatch = line.match(OPTION_RE);
+      if (optionMatch) {
+        const letter = optionMatch[1] || optionMatch[3];
+        const text = cleanText(optionMatch[2] || optionMatch[4]);
+
+        if (letter in options) {
+          throw new Error(`${courseLabel}, pregunta ${number}: alternativa ${letter} duplicada.`);
+        }
+
+        options[letter] = text;
+        currentLetter = letter;
+        continue;
+      }
+
+      // Texto de continuación (enunciado o alternativa partida en varias líneas).
+      if (currentLetter) {
+        options[currentLetter] = cleanText(`${options[currentLetter]} ${stripped}`);
+      } else {
+        statementParts.push(stripped);
+      }
+    }
+
+    const missing = LETTERS.filter((letter) => !(letter in options));
+    if (missing.length > 0) {
+      throw new Error(`${courseLabel}, pregunta ${number}: faltan las alternativas ${missing.join(', ')}.`);
+    }
+
+    return {
+      number,
+      text: cleanText(statementParts.join(' ')),
+      options: Object.fromEntries(LETTERS.map((letter) => [letter, options[letter]])),
+    };
+  }
+
+  function parseCourse(label, title, body) {
+    const keyMatch = body.match(KEY_HEADING_RE);
+    if (!keyMatch) {
+      throw new Error(`${label}: falta la sección '## Clave de respuestas'.`);
+    }
+
+    const keyIndex = keyMatch.index;
+    const questionsText = body.slice(0, keyIndex);
+    const keyText = body.slice(keyIndex + keyMatch[0].length);
+    const answers = parseAnswers(keyText, label);
+
+    const questionMatches = allMatches(questionsText, QUESTION_RE);
+    if (questionMatches.length === 0) {
+      throw new Error(`${label}: no se encontraron preguntas.`);
+    }
+
+    const seenNumbers = new Set();
+    const questions = questionMatches.map((match, index) => {
+      const number = Number(match[1] || match[3]);
+      const rawText = match[2] || match[4] || '';
+      const blockStart = match.index + match[0].length;
+      const blockEnd = index + 1 < questionMatches.length
+        ? questionMatches[index + 1].index
+        : questionsText.length;
+
+      if (seenNumbers.has(number)) {
+        throw new Error(`${label}: número de pregunta duplicado (${number}).`);
+      }
+      seenNumbers.add(number);
+
+      const question = parseQuestionBlock(number, rawText, questionsText.slice(blockStart, blockEnd), label);
+      const answer = answers[number];
+
+      if (!answer) {
+        throw new Error(`${label}, pregunta ${number}: no tiene respuesta en la clave.`);
+      }
+      if (!(answer in question.options)) {
+        throw new Error(`${label}, pregunta ${number}: respuesta ${answer} inválida.`);
+      }
+
+      question.id = `${label.toLowerCase().replace(/\s+/g, '')}-q${String(number).padStart(2, '0')}`;
+      question.answer = answer;
+      return question;
+    });
+
+    questions.sort((a, b) => a.number - b.number);
+
+    return {
+      id: label.replace(/\s+/g, '').toLowerCase(),
+      label,
+      title: title.trim(),
+      total: questions.length,
+      questions,
+    };
+  }
+
+  function parseBank(markdown) {
+    const raw = String(markdown ?? '').replace(/\r\n?/g, '\n');
+    const courseMatches = allMatches(raw, COURSE_RE);
+
+    if (courseMatches.length === 0) {
+      throw new Error("No se encontraron secciones '# CURSO NN: ...' en el banco.");
+    }
+
+    const courses = courseMatches.map((match, index) => {
+      const blockStart = match.index + match[0].length;
+      const blockEnd = index + 1 < courseMatches.length
+        ? courseMatches[index + 1].index
+        : raw.length;
+      return parseCourse(match[1].trim(), match[2], raw.slice(blockStart, blockEnd));
+    });
+
+    if (courses.length !== 4) {
+      throw new Error(`Se encontraron ${courses.length} cursos; el simulacro necesita exactamente 4.`);
+    }
+
+    return {
+      source: BANK_FILE,
+      perCourse: PER_COURSE,
+      totalQuestions: courses.reduce((total, course) => total + course.total, 0),
+      courses,
+    };
+  }
+
   function validateBank(data) {
     if (!data || !Array.isArray(data.courses) || data.courses.length === 0) {
       throw new Error('El banco no contiene cursos.');
+    }
+    if (data.courses.length !== 4) {
+      throw new Error(`Se esperaban 4 cursos y se encontraron ${data.courses.length}.`);
     }
     if (!Number.isInteger(data.perCourse) || data.perCourse < 1) {
       throw new Error('El banco no indica cuántas preguntas usar por curso.');
@@ -754,7 +924,11 @@
           <div class="error-icon">!</div>
           <h1>No se pudo cargar el banco</h1>
           <p>${escapeHtml(message)}</p>
-          <p style="margin-top:12px">Ejecuta el servidor local desde esta carpeta y vuelve a intentarlo:</p>
+          <p style="margin-top:12px">
+            Comprueba que <code>${BANK_FILE}</code> esté junto a <code>index.html</code>
+            y que el despliegue lo incluya como archivo estático.
+          </p>
+          <p style="margin-top:8px">En local puedes levantar la aplicación con:</p>
           <code>python3 server.py</code>
           <div style="margin-top:20px">
             <button class="btn btn-primary" type="button" data-action="retry">${ICONS.refresh} Reintentar</button>
@@ -1146,19 +1320,14 @@
     `;
 
     try {
-      const response = await fetch('/api/bank', { cache: 'no-store' });
+      // Ruta relativa: funciona en la raíz de Vercel, en GitHub Pages con subruta y en local.
+      const response = await fetch(BANK_FILE, { cache: 'no-store' });
       if (!response.ok) {
-        let detail = `El servidor respondió con estado ${response.status}.`;
-        try {
-          const payload = await response.json();
-          if (payload && payload.error) detail = payload.error;
-        } catch {
-          // Respuesta no JSON.
-        }
-        throw new Error(detail);
+        throw new Error(`No se pudo descargar ${BANK_FILE} (HTTP ${response.status}).`);
       }
 
-      const data = await response.json();
+      const markdown = await response.text();
+      const data = parseBank(markdown);
       validateBank(data);
       bank = data;
 

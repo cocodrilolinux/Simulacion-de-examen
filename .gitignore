@@ -1,0 +1,6 @@
+# Dependencias y artefactos locales
+__pycache__/
+*.py[cod]
+.vercel/
+node_modules/
+.DS_Store
